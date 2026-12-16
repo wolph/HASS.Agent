@@ -119,6 +119,10 @@ namespace HASS.Agent.Satellite.Service.MQTT
         /// <param name="arg"></param>
         private async Task OnMqttDisconnected(MqttClientDisconnectedEventArgs arg)
         {
+            // every failed connection attempt raises this event as well, OnMqttConnectionFailed handles those
+            if (!arg.ClientWasConnected)
+                return;
+
             try
             {
                 _isReady = false;
