@@ -194,12 +194,15 @@ namespace HASS.Agent.Sensors
                     // sensors that reported a change (eg. serial ports added or removed) get published right away
                     SensorChangeNotifier.ResetPending(Variables.SingleValueSensors, Variables.MultiValueSensors);
 
+                    // a sensor that hangs gets skipped instead of stalling all the others
+                    bool respectChecks = !firstRun;
+
                     if (SingleValueSensorsPresent())
                     {
                         foreach (var sensor in Variables.SingleValueSensors.TakeWhile(_ => !_pause).TakeWhile(_ => _active))
                         {
                             if (_pause || Variables.MqttManager.GetStatus() != MqttStatus.Connected) continue;
-                            await sensor.PublishStateAsync(!firstRun);
+                            await SensorUpdateGuard.RunAsync(sensor, () => sensor.PublishStateAsync(respectChecks));
                         }
                     }
 
@@ -209,7 +212,7 @@ namespace HASS.Agent.Sensors
                     foreach (var sensor in Variables.MultiValueSensors.TakeWhile(_ => !_pause).TakeWhile(_ => _active))
                     {
                         if (_pause || Variables.MqttManager.GetStatus() != MqttStatus.Connected) continue;
-                        await sensor.PublishStatesAsync(!firstRun);
+                        await SensorUpdateGuard.RunAsync(sensor, () => sensor.PublishStatesAsync(respectChecks));
                     }
                 }
                 catch (Exception ex)
