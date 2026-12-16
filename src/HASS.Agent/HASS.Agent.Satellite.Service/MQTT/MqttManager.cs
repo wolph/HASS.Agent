@@ -32,6 +32,9 @@ namespace HASS.Agent.Satellite.Service.MQTT
         private MqttStatus _status = MqttStatus.Connecting;
         private readonly object _statusLock = new();
 
+        // start of the current run of failed connection attempts, null while connected
+        private DateTime? _connectingFailedSinceUtc = null;
+
         /// <summary>
         /// Returns whether the client is connected
         /// </summary>
@@ -164,33 +167,32 @@ namespace HASS.Agent.Satellite.Service.MQTT
         /// <summary>
         /// Fires when connecting to the broker failed
         /// </summary>
-        private async Task OnMqttConnectionFailed(ConnectingFailedEventArgs arg)
+        /// <remarks>
+        /// The managed client awaits this handler before it schedules its next connection attempt,
+        /// so it has to return right away: waiting out the grace period in here holds back every reconnect.
+        /// </remarks>
+        private Task OnMqttConnectionFailed(ConnectingFailedEventArgs arg)
         {
             try
             {
-                // give the connection the grace period to recover
-                var runningTimer = Stopwatch.StartNew();
-                while (runningTimer.Elapsed.TotalSeconds < Variables.ServiceSettings?.DisconnectedGracePeriodSeconds)
-                {
-                    // recovered
-                    if (IsConnected())
-                        return;
+                int gracePeriod = Variables.ServiceSettings?.DisconnectedGracePeriodSeconds ?? 0;
 
-                    await Task.Delay(TimeSpan.FromSeconds(5));
-                }
-
-                // nope, call it - unless we connected after the last check (see OnMqttDisconnected)
                 lock (_statusLock)
                 {
                     if (IsConnected())
-                        return;
+                        return Task.CompletedTask;
+
+                    // only call it once the grace period is over, the managed client keeps retrying meanwhile
+                    _connectingFailedSinceUtc ??= DateTime.UtcNow;
+                    if (DateTime.UtcNow - _connectingFailedSinceUtc.Value < TimeSpan.FromSeconds(gracePeriod))
+                        return Task.CompletedTask;
 
                     _status = MqttStatus.Error;
                 }
 
                 // log only once
                 if (_connectingFailureNotified)
-                    return;
+                    return Task.CompletedTask;
 
                 _connectingFailureNotified = true;
 
@@ -200,6 +202,8 @@ namespace HASS.Agent.Satellite.Service.MQTT
             {
                 Log.Error("[MQTT] Error while trying to handle failed connection: {msg}", exc.ToString());
             }
+
+            return Task.CompletedTask;
         }
 
         private Task OnMqttConnected(MqttClientConnectedEventArgs arg)
@@ -207,6 +211,7 @@ namespace HASS.Agent.Satellite.Service.MQTT
             lock (_statusLock)
             {
                 _status = MqttStatus.Connected;
+                _connectingFailedSinceUtc = null;
             }
 
             Log.Information("[MQTT] Connected");
@@ -242,6 +247,7 @@ namespace HASS.Agent.Satellite.Service.MQTT
                 lock (_statusLock)
                 {
                     _status = MqttStatus.Connecting;
+                    _connectingFailedSinceUtc = null;
                 }
                 _disconnectionNotified = false;
                 _connectingFailureNotified = false;

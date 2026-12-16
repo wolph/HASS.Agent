@@ -42,6 +42,9 @@ namespace HASS.Agent.MQTT
         private MqttStatus _status = MqttStatus.Connecting;
         private readonly object _statusLock = new();
 
+        // start of the current run of failed connection attempts, null while connected
+        private DateTime? _connectingFailedSinceUtc = null;
+
         /// <summary>
         /// Returns whether the client is connected
         /// </summary>
@@ -198,58 +201,52 @@ namespace HASS.Agent.MQTT
         /// <summary>
         /// Fires when connecting to the broker failed
         /// </summary>
-        private async Task OnMqttConnectionFailed(ConnectingFailedEventArgs arg)
+        /// <remarks>
+        /// The managed client awaits this handler before it schedules its next connection attempt,
+        /// so it has to return right away: waiting out the grace period in here holds back every reconnect.
+        /// </remarks>
+        private Task OnMqttConnectionFailed(ConnectingFailedEventArgs arg)
         {
-            Variables.MainForm?.SetMqttStatus(ComponentStatus.Connecting);
+            int gracePeriod = Variables.AppSettings.DisconnectedGracePeriodSeconds;
 
-            var gracePeriod = Variables.AppSettings.DisconnectedGracePeriodSeconds;
-
-            // give the connection the grace period to recover
-            var runningTimer = Stopwatch.StartNew();
-            while (runningTimer.Elapsed.TotalSeconds < gracePeriod)
+            bool resumedRecently = false;
+            if (Variables.AppSettings.MqttIgnoreGracePeriod)
             {
-                await Task.Delay(TimeSpan.FromSeconds(5));
-
-                if (IsConnected())
-                {
-                    // recovered
-                    if (_status == MqttStatus.Connected)
-                        return;
-
-                    _status = MqttStatus.Connected;
-                    Variables.MainForm?.SetMqttStatus(ComponentStatus.Ok);
-                    Log.Information("[MQTT] Reconnected from failed connection");
-
-                    return;
-                }
-
-                if (Variables.AppSettings.MqttIgnoreGracePeriod)
-                {
-                    var lastResumed = SystemStateManager.LastEventOccurrence.TryGetValue(SystemStateEvent.Resume, out var lastResumeEventDate);
-                    if (lastResumed && DateTime.Now < lastResumeEventDate.AddSeconds(gracePeriod))
-                    {
-                        Log.Information("[MQTT] System resumed more than {gracePeriod} seconds ago, ignoring grace period on connection failed");
-                        break;
-                    }
-                }
+                bool lastResumed = SystemStateManager.LastEventOccurrence.TryGetValue(SystemStateEvent.Resume, out DateTime lastResumeEventDate);
+                resumedRecently = lastResumed && DateTime.Now < lastResumeEventDate.AddSeconds(gracePeriod);
             }
 
-            // nope, call it - unless we connected after the last check (see OnMqttDisconnected)
+            bool withinGracePeriod;
             lock (_statusLock)
             {
                 if (IsConnected())
-                    return;
+                    return Task.CompletedTask;
 
-                _status = MqttStatus.Error;
+                _connectingFailedSinceUtc ??= DateTime.UtcNow;
+                withinGracePeriod = !resumedRecently && DateTime.UtcNow - _connectingFailedSinceUtc.Value < TimeSpan.FromSeconds(gracePeriod);
+
+                // only call it once the grace period is over, the managed client keeps retrying meanwhile
+                if (!withinGracePeriod)
+                    _status = MqttStatus.Error;
             }
-            
+
+            if (withinGracePeriod)
+            {
+                Variables.MainForm?.SetMqttStatus(ComponentStatus.Connecting);
+
+                return Task.CompletedTask;
+            }
+
             Variables.MainForm?.SetMqttStatus(ComponentStatus.Failed);
 
             // log only once
             if (_connectingFailureNotified)
-                return;
+                return Task.CompletedTask;
 
             _connectingFailureNotified = true;
+
+            if (resumedRecently)
+                Log.Information("[MQTT] System resumed less than {gracePeriod} seconds ago, ignoring grace period on connection failed", gracePeriod);
 
             var excMsg = arg.Exception.ToString();
             if (excMsg.Contains("SocketException"))
@@ -262,6 +259,8 @@ namespace HASS.Agent.MQTT
                 Log.Fatal(arg.Exception, "[MQTT] Error while connecting: {err}", arg.Exception.Message);
 
             Variables.MainForm?.ShowToolTip(Languages.MqttManager_ToolTip_ConnectionFailed, true);
+
+            return Task.CompletedTask;
         }
 
         private Task OnMqttConnected(MqttClientConnectedEventArgs arg)
@@ -269,6 +268,7 @@ namespace HASS.Agent.MQTT
             lock (_statusLock)
             {
                 _status = MqttStatus.Connected;
+                _connectingFailedSinceUtc = null;
             }
             
             Variables.MainForm?.SetMqttStatus(ComponentStatus.Ok);
@@ -308,6 +308,7 @@ namespace HASS.Agent.MQTT
                 lock (_statusLock)
                 {
                     _status = MqttStatus.Connecting;
+                    _connectingFailedSinceUtc = null;
                 }
                 
                 Variables.MainForm?.SetMqttStatus(ComponentStatus.Connecting);
