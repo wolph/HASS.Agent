@@ -45,6 +45,9 @@ namespace HASS.Agent.MQTT
         // start of the current run of failed connection attempts, null while connected
         private DateTime? _connectingFailedSinceUtc = null;
 
+        // consecutive failed connection attempts, sets the delay before the next one
+        private int _connectingFailedAttempts = 0;
+
         /// <summary>
         /// Returns whether the client is connected
         /// </summary>
@@ -227,6 +230,7 @@ namespace HASS.Agent.MQTT
                     return Task.CompletedTask;
 
                 _connectingFailedSinceUtc ??= DateTime.UtcNow;
+                SetNextReconnectDelay();
                 withinGracePeriod = !resumedRecently && DateTime.UtcNow - _connectingFailedSinceUtc.Value < TimeSpan.FromSeconds(gracePeriod);
 
                 // only call it once the grace period is over, the managed client keeps retrying meanwhile
@@ -267,12 +271,27 @@ namespace HASS.Agent.MQTT
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Backs off the delay before the managed client's next connection attempt, call with the status lock held
+        /// </summary>
+        /// <remarks>
+        /// The managed client reads the delay after it has awaited the connecting failed handlers,
+        /// so a new value applies to the wait that follows this attempt.
+        /// </remarks>
+        private void SetNextReconnectDelay()
+        {
+            _connectingFailedAttempts++;
+            if (_mqttClient?.Options != null)
+                _mqttClient.Options.AutoReconnectDelay = MqttReconnectBackoff.GetDelay(_connectingFailedAttempts);
+        }
+
         private Task OnMqttConnected(MqttClientConnectedEventArgs arg)
         {
             lock (_statusLock)
             {
                 _status = MqttStatus.Connected;
                 _connectingFailedSinceUtc = null;
+                _connectingFailedAttempts = 0;
             }
             
             Variables.MainForm?.SetMqttStatus(ComponentStatus.Ok);
@@ -313,6 +332,7 @@ namespace HASS.Agent.MQTT
                 {
                     _status = MqttStatus.Connecting;
                     _connectingFailedSinceUtc = null;
+                    _connectingFailedAttempts = 0;
                 }
                 
                 Variables.MainForm?.SetMqttStatus(ComponentStatus.Connecting);
@@ -826,7 +846,7 @@ namespace HASS.Agent.MQTT
             clientOptionsBuilder.Build();
 
             return new ManagedMqttClientOptionsBuilder()
-                .WithAutoReconnectDelay(TimeSpan.FromSeconds(5))
+                .WithAutoReconnectDelay(MqttReconnectBackoff.MinimumDelay)
                 .WithClientOptions(clientOptionsBuilder).Build();
         }
 
