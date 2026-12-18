@@ -26,6 +26,12 @@ namespace HASS.Agent.Sensors
         private static bool _active = true;
         private static bool _pause;
 
+        // runs the sensor updates, so one slow or hanging sensor can't hold up the others
+        private static readonly SensorUpdateDispatcher Dispatcher = new();
+
+        // how long pausing waits for sensor updates that are still running
+        private static readonly TimeSpan PauseTimeout = TimeSpan.FromSeconds(5);
+
         private static bool _discoveryPublished = false;
 
         private static DateTime _lastAutoDiscoPublish = DateTime.MinValue;
@@ -57,7 +63,17 @@ namespace HASS.Agent.Sensors
         /// <summary>
         /// Pause processing sensor states
         /// </summary>
-        internal static void Pause() => _pause = true;
+        /// <remarks>
+        /// Waits up to <see cref="PauseTimeout"/> for running updates, so they can't publish
+        /// or overwrite sensor checks after the caller has moved on. Hanging updates aren't waited for.
+        /// </remarks>
+        internal static void Pause()
+        {
+            _pause = true;
+
+            if (!Dispatcher.WaitForRunningUpdates(PauseTimeout))
+                Log.Warning("[SENSORS] Paused while sensor updates were still running after {timeout} seconds", PauseTimeout.TotalSeconds);
+        }
 
         /// <summary>
         /// Resume processing sensor states
@@ -194,7 +210,7 @@ namespace HASS.Agent.Sensors
                     // sensors that reported a change (eg. serial ports added or removed) get published right away
                     SensorChangeNotifier.ResetPending(Variables.SingleValueSensors, Variables.MultiValueSensors);
 
-                    // a sensor that hangs gets skipped instead of stalling all the others
+                    // updates run in the background, the loop only waits for a free slot
                     bool respectChecks = !firstRun;
 
                     if (SingleValueSensorsPresent())
@@ -202,7 +218,7 @@ namespace HASS.Agent.Sensors
                         foreach (var sensor in Variables.SingleValueSensors.TakeWhile(_ => !_pause).TakeWhile(_ => _active))
                         {
                             if (_pause || Variables.MqttManager.GetStatus() != MqttStatus.Connected) continue;
-                            await SensorUpdateGuard.RunAsync(sensor, () => sensor.PublishStateAsync(respectChecks));
+                            await Dispatcher.DispatchAsync(sensor, () => sensor.PublishStateAsync(respectChecks));
                         }
                     }
 
@@ -212,7 +228,7 @@ namespace HASS.Agent.Sensors
                     foreach (var sensor in Variables.MultiValueSensors.TakeWhile(_ => !_pause).TakeWhile(_ => _active))
                     {
                         if (_pause || Variables.MqttManager.GetStatus() != MqttStatus.Connected) continue;
-                        await SensorUpdateGuard.RunAsync(sensor, () => sensor.PublishStatesAsync(respectChecks));
+                        await Dispatcher.DispatchAsync(sensor, () => sensor.PublishStatesAsync(respectChecks));
                     }
                 }
                 catch (Exception ex)
